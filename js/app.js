@@ -50,8 +50,10 @@ let waypoints = [];        // [{lng, lat, marker}]
 let profile = 'gravel';
 let routing = false;
 let routeQueued = false;
-let routeCoords = [];      // koordinat rute aktif [[lon,lat,ele], ...] untuk chart & export
-let routeSourceName = null; // 'route' | 'gpx' — sumber data chart aktif
+let routeCoords = [];      // koordinat rute aktif [[lon,lat,ele], ...] untuk chart, export & navigasi
+let baseTrack = null;      // GPX yang di-import {name, coords, dist, ascend} — segmen fix, waypoint nyambung dari ujungnya
+let baseMarker = null;
+let routeGen = 0;          // naik tiap clear/import, biar hasil BRouter yang telat gak nimpa state baru
 
 const $ = id => document.getElementById(id);
 const statusEl = $('status');
@@ -95,6 +97,11 @@ map.on('load', () => {
 });
 
 function emptyFC() { return { type: 'FeatureCollection', features: [] }; }
+function lineFC(coords) {
+  return coords.length > 1
+    ? { type: 'FeatureCollection', features: [{ type: 'Feature', geometry: { type: 'LineString', coordinates: coords }, properties: {} }] }
+    : emptyFC();
+}
 
 /* ================= riwayat rute (localStorage) ================= */
 const SAVE_KEY = 'gowes-route-v1';
@@ -103,9 +110,9 @@ function saveState() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     try {
-      if (!waypoints.length) { localStorage.removeItem(SAVE_KEY); return; }
+      if (!waypoints.length && !baseTrack) { localStorage.removeItem(SAVE_KEY); return; }
       localStorage.setItem(SAVE_KEY, JSON.stringify({
-        profile, points: waypoints.map(w => [w.lng, w.lat])
+        profile, points: waypoints.map(w => [w.lng, w.lat]), base: baseTrack
       }));
     } catch (err) { console.error(err); }
   }, 300);
@@ -113,14 +120,28 @@ function saveState() {
 function restoreState() {
   let saved;
   try { saved = JSON.parse(localStorage.getItem(SAVE_KEY)); } catch { return; }
-  if (!saved?.points?.length) return;
+  if (!saved?.points?.length && !saved?.base) return;
   if (saved.profile) {
     profile = saved.profile;
     document.querySelectorAll('.profile-picker button').forEach(b => b.classList.toggle('active', b.dataset.profile === profile));
   }
-  saved.points.forEach(([lng, lat]) => addWaypoint(lng, lat, false));
-  if (waypoints.length) map.setCenter([waypoints[0].lng, waypoints[0].lat]);
+  if (saved.base) setBaseTrack(saved.base);
+  (saved.points || []).forEach(([lng, lat]) => addWaypoint(lng, lat, false));
+  const first = baseTrack ? baseTrack.coords[0] : [waypoints[0].lng, waypoints[0].lat];
+  map.setCenter([first[0], first[1]]);
   requestRoute();
+}
+
+// GPX import jadi awal rute: geometrinya dipakai apa adanya (gak di-route ulang),
+// waypoint baru di-route BRouter mulai dari titik akhir GPX
+function setBaseTrack(track) {
+  baseTrack = { name: track.name, coords: track.coords, dist: track.dist, ascend: track.ascend };
+  baseMarker?.remove();
+  const el = document.createElement('div');
+  el.className = 'wp start';
+  el.textContent = 'S';
+  baseMarker = new maplibregl.Marker({ element: el }).setLngLat(track.coords[0].slice(0, 2)).addTo(map);
+  relabelMarkers();
 }
 
 /* ================= waypoints ================= */
@@ -145,12 +166,16 @@ function addWaypoint(lng, lat, autoRoute = true) {
 }
 
 function relabelMarkers() {
+  // ada baseTrack → titik S = awal GPX, waypoint mulai dari nomor 1
+  const off = baseTrack ? 1 : 0;
+  const total = waypoints.length + off;
   waypoints.forEach((wp, i) => {
     const el = wp.marker.getElement();
+    const n = i + off;
     el.classList.remove('start', 'end');
-    if (i === 0) { el.classList.add('start'); el.textContent = 'S'; }
-    else if (i === waypoints.length - 1 && waypoints.length > 1) { el.classList.add('end'); el.textContent = 'F'; }
-    else el.textContent = i;
+    if (n === 0) { el.classList.add('start'); el.textContent = 'S'; }
+    else if (n === total - 1) { el.classList.add('end'); el.textContent = 'F'; }
+    else el.textContent = n;
   });
   $('statWp').textContent = waypoints.length;
 }
@@ -163,17 +188,22 @@ $('btnUndo').addEventListener('click', () => {
   saveState();
 });
 
-$('btnClear').addEventListener('click', () => {
+$('btnClear').addEventListener('click', () => { clearAll(); hideToast(); });
+
+function clearAll() {
+  routeGen++;
   waypoints.forEach(w => w.marker.remove());
   waypoints = [];
+  baseTrack = null;
+  baseMarker?.remove();
+  baseMarker = null;
   relabelMarkers();
-  map.getSource('route') && map.getSource('route').setData(emptyFC());
-  map.getSource('gpx') && map.getSource('gpx').setData(emptyFC());
-  setRouteData([], null);
+  map.getSource('route')?.setData(emptyFC());
+  map.getSource('gpx')?.setData(emptyFC());
+  setRouteData([]);
   setStats(0, 0);
-  hideToast();
   saveState();
-});
+}
 
 /* ================= search location ================= */
 const searchInput = $('searchInput');
@@ -241,32 +271,43 @@ document.querySelectorAll('.profile-picker button').forEach(btn => {
 });
 
 /* ================= routing (BRouter) ================= */
+function brouterUrl(points, prof) {
+  const lonlats = points.map(p => `${p[0].toFixed(6)},${p[1].toFixed(6)}`).join('|');
+  return `https://brouter.de/brouter?lonlats=${lonlats}&profile=${prof}&alternativeidx=0&format=geojson`;
+}
+
+// rute cuma GPX (atau kosong) → tampilin apa adanya tanpa BRouter
+function showBaseOnly() {
+  const coords = baseTrack ? baseTrack.coords : [];
+  map.getSource('route')?.setData(lineFC(coords));
+  setRouteData(coords);
+  setStats(baseTrack ? baseTrack.dist / 1000 : 0, baseTrack ? baseTrack.ascend : 0);
+}
+
 async function requestRoute() {
-  if (waypoints.length < 2) {
-    map.getSource('route') && map.getSource('route').setData(emptyFC());
-    if (routeSourceName === 'route') setRouteData([], null);
-    if (waypoints.length === 0 && routeSourceName === null) setStats(0, 0);
-    return;
-  }
+  const pts = waypoints.map(w => [w.lng, w.lat]);
+  if (baseTrack) pts.unshift(baseTrack.coords[baseTrack.coords.length - 1]);
+  if (pts.length < 2) { showBaseOnly(); return; }
   if (routing) { routeQueued = true; return; }
   routing = true;
+  const gen = routeGen;
   toast('Menghitung rute…', false, true);
 
-  const lonlats = waypoints.map(w => `${w.lng.toFixed(6)},${w.lat.toFixed(6)}`).join('|');
-  const url = `https://brouter.de/brouter?lonlats=${lonlats}&profile=${profile}&alternativeidx=0&format=geojson`;
-
   try {
-    const res = await fetch(url);
+    const res = await fetch(brouterUrl(pts, profile));
     if (!res.ok) throw new Error(await res.text());
     const gj = await res.json();
-    map.getSource('route').setData(gj);
+    if (gen !== routeGen) return; // udah di-clear / ganti GPX pas nunggu
 
     const feat = gj.features?.[0];
     const props = feat?.properties || {};
-    const distKm = (parseFloat(props['track-length'] || 0) / 1000);
-    const ascend = parseInt(props['filtered ascend'] || props['plain-ascend'] || 0, 10);
+    const routed = feat?.geometry?.coordinates || [];
+    const coords = baseTrack ? baseTrack.coords.concat(routed.slice(1)) : routed;
+    const distKm = (parseFloat(props['track-length'] || 0) + (baseTrack?.dist || 0)) / 1000;
+    const ascend = parseInt(props['filtered ascend'] || props['plain-ascend'] || 0, 10) + (baseTrack?.ascend || 0);
+    map.getSource('route').setData(lineFC(coords));
     setStats(distKm, ascend);
-    setRouteData(feat?.geometry?.coordinates || [], 'route');
+    setRouteData(coords);
     hideToast();
   } catch (err) {
     console.error(err);
@@ -300,10 +341,9 @@ function updateEstimate(distKm, ascendM) {
 }
 
 /* ================= route data → chart + export ================= */
-function setRouteData(coords, sourceName) {
+function setRouteData(coords) {
   routeCoords = coords;
-  routeSourceName = coords.length ? sourceName : null;
-  $('btnExport').disabled = !(routeSourceName === 'route' && coords.length > 1);
+  $('btnExport').disabled = coords.length < 2;
   $('btnNav').disabled = coords.length < 2;
   buildElevSeries();
   drawChart();
@@ -430,15 +470,14 @@ window.addEventListener('resize', () => { if (document.body.classList.contains('
 /* ================= export GPX ================= */
 $('btnExport').addEventListener('click', () => {
   if (!routeCoords.length) return;
-  const esc = s => String(s);
   const now = new Date().toISOString();
   let gpx = '<?xml version="1.0" encoding="UTF-8"?>\n' +
     '<gpx version="1.1" creator="Gowes" xmlns="http://www.topografix.com/GPX/1/1">\n' +
     `  <metadata><name>Rute Gowes</name><time>${now}</time></metadata>\n` +
     '  <trk><name>Rute Gowes</name><trkseg>\n';
   for (const c of routeCoords) {
-    gpx += `    <trkpt lat="${esc(c[1].toFixed(6))}" lon="${esc(c[0].toFixed(6))}">`;
-    if (c.length > 2 && isFinite(c[2])) gpx += `<ele>${esc(Math.round(c[2] * 10) / 10)}</ele>`;
+    gpx += `    <trkpt lat="${c[1].toFixed(6)}" lon="${c[0].toFixed(6)}">`;
+    if (c.length > 2 && isFinite(c[2])) gpx += `<ele>${Math.round(c[2] * 10) / 10}</ele>`;
     gpx += '</trkpt>\n';
   }
   gpx += '  </trkseg></trk>\n</gpx>\n';
@@ -510,12 +549,13 @@ async function loadGpx(xmlText, name) {
   });
 
   if (!lines.length) { toast('Tidak ada track di file GPX ini', true); return; }
+  if ((waypoints.length || baseTrack) && !confirm('Ganti rute sekarang dengan GPX ini?')) return;
 
-  const fc = {
+  const linesFC = ls => ({
     type: 'FeatureCollection',
-    features: lines.map(l => ({ type: 'Feature', geometry: { type: 'LineString', coordinates: l.coords }, properties: {} }))
-  };
-  map.getSource('gpx').setData(fc);
+    features: ls.map(l => ({ type: 'Feature', geometry: { type: 'LineString', coordinates: l.coords }, properties: {} }))
+  });
+  map.getSource('gpx').setData(linesFC(lines));
 
   const bounds = new maplibregl.LngLatBounds();
   lines.forEach(l => l.coords.forEach(c => bounds.extend([c[0], c[1]])));
@@ -523,13 +563,14 @@ async function loadGpx(xmlText, name) {
 
   const active = lines.length > 1 ? await pickGpxTrack(lines) : lines[0];
 
-  // kalau belum ada rute buatan sendiri → GPX jadi sumber stats & chart
-  if (waypoints.length < 2) {
-    setStats(active.dist / 1000, active.ascend);
-    setRouteData(active.coords, 'gpx');
-    $('btnExport').disabled = true; // export hanya untuk rute buatan sendiri
-  }
-  toast(`GPX dimuat: ${name}${lines.length > 1 ? ' — ' + active.name : ''}`);
+  // track terpilih jadi awal rute yang bisa dilanjutin (tap peta = nambah rute dari ujung GPX);
+  // track lain tetep tampil biru putus-putus sebagai referensi
+  clearAll();
+  map.getSource('gpx').setData(linesFC(lines.filter(l => l !== active)));
+  setBaseTrack(active);
+  showBaseOnly();
+  saveState();
+  toast(`GPX dimuat: ${name}${lines.length > 1 ? ' — ' + active.name : ''} · tap peta buat lanjutin rute`);
 }
 
 function pickGpxTrack(lines) {
@@ -558,6 +599,9 @@ let lastBearing = 0;
 let offRouteSince = null;
 let navRecalculating = false;
 let maneuverData = { cum: [], total: 0, maneuvers: [] };
+let navCoords = [];   // rute yang lagi dinavigasi — bisa beda dari routeCoords setelah recalc, rute rencana gak diubah
+let navIdx = -1;      // index progress di navCoords; -1 = belum lock posisi awal
+const REJOIN_AHEAD_M = 300;
 let maneuverPtr = 0;
 let compassHeading = null;
 let orientationHandler = null;
@@ -581,8 +625,7 @@ function startNavigation() {
   followMode = true;
   lastBearing = map.getBearing();
   $('btnRecenter').classList.remove('show');
-  maneuverData = buildManeuvers(routeCoords);
-  maneuverPtr = 0;
+  setNavRoute(routeCoords);
   document.body.classList.add('nav-mode');
   map.easeTo({ pitch: 0, zoom: 17, duration: 600 });
   navWatchId = navigator.geolocation.watchPosition(onNavPosition, onNavError, {
@@ -652,6 +695,8 @@ function stopNavigation() {
   map.easeTo({ pitch: 0, bearing: 0, duration: 600 });
   lastNavPos = null;
   offRouteSince = null;
+  navIdx = -1;
+  map.getSource('route')?.setData(lineFC(routeCoords)); // balikin rute rencana kalau tadi sempat recalc
   wakeLock?.release().catch(() => {});
   wakeLock = null;
   detachOrientation();
@@ -690,11 +735,16 @@ function onNavPosition(pos) {
     map.easeTo({ center: [lng, lat], bearing: camDiff > 8 ? bearing : map.getBearing(), duration: 500 });
   }
 
-  const idx = nearestRouteIndex(routeCoords, lng, lat);
-  const distToRoute = haversine([lng, lat], routeCoords[idx]);
-  const remaining = remainingDistance(routeCoords, idx);
+  const { cum, total } = maneuverData;
+  const idx = navIdx < 0
+    ? initialRouteIndex(navCoords, lng, lat)
+    : windowedRouteIndex(navCoords, cum, navIdx, lng, lat);
+  navIdx = idx;
+  const snap = snapToRoute(navCoords, cum, idx, [lng, lat]);
+  const distToRoute = snap.dist;
+  const remaining = total - snap.along;
   updateNavReadout(remaining, speed);
-  updateManeuver(maneuverData.cum[idx] ?? 0);
+  updateManeuver(snap.along);
 
   if (remaining < 20) {
     toast('Sampai tujuan 🎉');
@@ -718,21 +768,35 @@ function updateNavReadout(remainingM, speedMs) {
   $('navEta').textContent = Math.max(1, Math.round(remainingM / v / 60)) + ' menit';
 }
 
+function setNavRoute(coords) {
+  navCoords = coords;
+  maneuverData = buildManeuvers(coords);
+  maneuverPtr = 0;
+}
+
+// Off-route: route dari posisi sekarang ke titik rute rencana ~300m di depan, sisanya pakai rute rencana.
+// Dulu route ulang langsung ke finish → BRouter nyari jalan pintas (sering motong lewat gang)
+// dan waypoint tengah kebuang. Rejoin jaga jalur yang udah dipilih + gak skip waypoint.
 async function recalcFromPosition(lng, lat) {
-  if (navRecalculating || !waypoints.length) return;
+  if (navRecalculating) return;
   navRecalculating = true;
   toast('Menghitung ulang rute…', false, true);
-  const dest = waypoints[waypoints.length - 1];
-  const lonlats = `${lng.toFixed(6)},${lat.toFixed(6)}|${dest.lng.toFixed(6)},${dest.lat.toFixed(6)}`;
-  const url = `https://brouter.de/brouter?lonlats=${lonlats}&profile=${profile}&alternativeidx=0&format=geojson`;
+  const coords = navCoords, cum = maneuverData.cum;
+  const from = Math.max(navIdx, 0);
+  let j = from;
+  while (j < coords.length - 1 && cum[j] - cum[from] < REJOIN_AHEAD_M) j++;
+  // ponytail: detour pakai fastbike (penalti path/track/unpaved) biar gak dibelokin ke gang; MTB tetep mtb
+  const detourProfile = profile === 'mtb' ? 'mtb' : 'fastbike';
   try {
-    const res = await fetch(url);
+    const res = await fetch(brouterUrl([[lng, lat], coords[j]], detourProfile));
     if (!res.ok) throw new Error(await res.text());
     const gj = await res.json();
-    map.getSource('route').setData(gj);
-    routeCoords = gj.features?.[0]?.geometry?.coordinates || routeCoords;
-    maneuverData = buildManeuvers(routeCoords);
-    maneuverPtr = 0;
+    const detour = gj.features?.[0]?.geometry?.coordinates;
+    if (!detour?.length) throw new Error('rute kosong');
+    if (!navMode || navCoords !== coords) return; // nav udah stop / rute udah ganti
+    setNavRoute(detour.concat(coords.slice(j + 1)));
+    navIdx = 0;
+    map.getSource('route').setData(lineFC(navCoords));
     hideToast();
   } catch (err) {
     console.error(err);
@@ -773,9 +837,9 @@ function turnLabel(diff) {
 }
 function buildManeuvers(coords) {
   const n = coords.length;
-  if (n < 3) return { cum: coords.map(() => 0), total: 0, maneuvers: [] };
   const cum = new Array(n).fill(0);
   for (let i = 1; i < n; i++) cum[i] = cum[i - 1] + haversine(coords[i - 1], coords[i]);
+  if (n < 3) return { cum, total: cum[n - 1] || 0, maneuvers: [] };
   const WINDOW = 18; // meter — smoothing biar noise titik GPX/route gak jadi "belokan" palsu
   const raw = [];
   let back = 0, fwd = 0;
@@ -821,18 +885,48 @@ function updateManeuver(userDist) {
   $('navInstLabel').textContent = next.turn.text;
 }
 
-function nearestRouteIndex(coords, lng, lat) {
-  let best = 0, bestD = Infinity;
-  for (let i = 0; i < coords.length; i++) {
+function nearestRouteIndex(coords, lng, lat, lo = 0, hi = coords.length - 1) {
+  let best = lo, bestD = Infinity;
+  for (let i = lo; i <= hi; i++) {
     const d = haversine([lng, lat], coords[i]);
     if (d < bestD) { bestD = d; best = i; }
   }
   return best;
 }
-function remainingDistance(coords, fromIndex) {
-  let d = 0;
-  for (let i = fromIndex; i < coords.length - 1; i++) d += haversine(coords[i], coords[i + 1]);
-  return d;
+// lock awal: titik paling awal yang dalam 50m. Rute loop start & finish sama dekat → harus pilih start,
+// kalau nearest global bisa kepilih finish dan nav langsung "sampai tujuan"
+function initialRouteIndex(coords, lng, lat) {
+  const i = coords.findIndex(c => haversine([lng, lat], c) < 50);
+  return i >= 0 ? i : nearestRouteIndex(coords, lng, lat);
+}
+// cari cuma di sekitar progress terakhir (50m ke belakang, 500m ke depan) — biar gak lompat ke leg lain
+// di rute loop/out-and-back yang lewat jalan sama 2x
+function windowedRouteIndex(coords, cum, from, lng, lat) {
+  let lo = from, hi = from;
+  while (lo > 0 && cum[from] - cum[lo - 1] < 50) lo--;
+  // hi === from: selalu ikutkan vertex berikutnya, segmen lurus panjang bisa >500m antar vertex
+  while (hi < coords.length - 1 && (hi === from || cum[hi + 1] - cum[from] < 500)) hi++;
+  return nearestRouteIndex(coords, lng, lat, lo, hi);
+}
+// proyeksi titik ke segmen a-b, equirectangular (akurat buat jarak pendek)
+function projectToSegment(p, a, b) {
+  const kx = Math.cos(p[1] * Math.PI / 180) * 111320, ky = 110540;
+  const ax = (a[0] - p[0]) * kx, ay = (a[1] - p[1]) * ky;
+  const dx = (b[0] - a[0]) * kx, dy = (b[1] - a[1]) * ky;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 ? Math.min(1, Math.max(0, -(ax * dx + ay * dy) / len2)) : 0;
+  return { dist: Math.hypot(ax + t * dx, ay + t * dy), t };
+}
+// jarak ke garis rute (bukan ke vertex) + posisi sepanjang rute. Jarak ke vertex bikin off-route palsu
+// di tengah segmen lurus panjang → recalc gak perlu
+function snapToRoute(coords, cum, idx, p) {
+  let best = { dist: haversine(p, coords[idx]), along: cum[idx] };
+  for (const i of [idx - 1, idx]) {
+    if (i < 0 || i >= coords.length - 1) continue;
+    const r = projectToSegment(p, coords[i], coords[i + 1]);
+    if (r.dist < best.dist) best = { dist: r.dist, along: cum[i] + r.t * (cum[i + 1] - cum[i]) };
+  }
+  return best;
 }
 function bearingBetween(a, b) {
   const rad = Math.PI / 180;
@@ -845,7 +939,16 @@ function bearingBetween(a, b) {
 (function navSelfCheck() {
   const sq = [[0, 0], [0, 0.001], [0.001, 0.001], [0.001, 0]];
   console.assert(nearestRouteIndex(sq, 0.0011, 0.0009) === 2, 'nav: nearestRouteIndex salah');
-  console.assert(remainingDistance(sq, 0) > 0, 'nav: remainingDistance salah');
+  const loop = [[0, 0], [0, 0.002], [0.002, 0.002], [0.002, 0], [0, 0.0001]]; // start ≈ finish
+  console.assert(initialRouteIndex(loop, 0, 0.00005) === 0, 'nav: lock awal rute loop kepilih finish');
+  const loopCum = buildManeuvers(loop).cum;
+  console.assert(windowedRouteIndex(loop, loopCum, 3, 0, 0.00005) === 4, 'nav: windowed harus maju ke finish');
+  console.assert(windowedRouteIndex(loop, loopCum, 0, 0, 0.00005) === 0, 'nav: windowed gak boleh lompat ke finish');
+  const long = [[0, 0], [0, 0.01], [0, 0.02]]; // vertex tiap ~1.1km
+  const longCum = buildManeuvers(long).cum;
+  console.assert(windowedRouteIndex(long, longCum, 0, 0, 0.009) === 1, 'nav: windowed nyangkut di segmen panjang');
+  const mid = snapToRoute(long, longCum, 0, [0.0001, 0.005]); // ~11m dari garis, ~550m dari vertex
+  console.assert(mid.dist < 15 && Math.abs(mid.along - 556) < 10, 'nav: snapToRoute salah');
   console.assert(Math.abs(bearingBetween([0, 0], [0, 1])) < 1, 'nav: bearingBetween salah');
   console.assert(signedAngleDiff(350, 10) === 20, 'nav: signedAngleDiff wrap salah');
   const lTurn = [[0,0],[0,0.0005],[0,0.001],[0.0006,0.0011],[0.0012,0.0011]]; // lurus lalu belok kanan

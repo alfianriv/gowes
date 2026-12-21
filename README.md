@@ -7,12 +7,14 @@ PWA rute sepeda: tap peta buat bikin rute, atau import GPX. Single-file static a
 - **3 mode rute**: Gravel, Roadbike, MTB (via [BRouter](https://brouter.de) public API)
 - **Cari lokasi** — search box pakai Nominatim (OSM), gratis, no API key
 - **Import/export GPX**, termasuk file dengan banyak track (muncul picker)
+- **Lanjutin rute GPX** — track hasil import jadi awal rute, tap peta buat nambah rute dari ujungnya (bagian GPX gak di-route ulang)
 - **Grafik elevasi** interaktif, tap chart → nunjuk titik di peta
 - **Estimasi waktu tempuh & kalori** (kasar, disesuaikan per profile + elevasi)
 - **Mode navigasi** ala Google Maps:
   - Auto-follow kamera ke lokasi GPS live, top-down view
   - Instruksi belok real-time (dihitung dari geometri rute — bukan nama jalan, BRouter publik gak expose itu)
-  - Auto recalculate rute kalau melenceng >40m dari track selama 5 detik
+  - Auto recalculate kalau melenceng >40m dari garis rute selama 5 detik — gabung balik ke rute rencana ~300m di depan (bukan route ulang ke finish), detour pakai profile fastbike biar gak dibelokin ke gang
+  - Aman buat rute loop / out-and-back (progress dilacak per-window, gak lompat ke leg lain)
   - Tombol recenter kalau map digeser manual pas navigasi
   - Wake lock — layar gak mati selama navigasi
 - **Riwayat rute** tersimpan otomatis di localStorage (auto-restore pas reload)
